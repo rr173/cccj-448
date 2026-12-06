@@ -120,3 +120,37 @@ def seed_root(c, store, gid, cid="cat-A", granted="2025-01-01T09:00:00Z"):
 
 def base_iso(h=9, m=0):
     return f"2026-01-01T{h:02d}:{m:02d}:00Z"
+
+
+class CounterRig:
+    """A lending-counter service that tests can stop and start at will.
+
+    Restarting keeps the same port and state file, so it exercises the real
+    persistence path; reception keeps pointing at the same base URL.
+    """
+
+    def __init__(self, counter_id):
+        from app.counter import CounterServer
+        self.counter_id = counter_id
+        self._server_cls = CounterServer
+        self.dir = tempfile.mkdtemp()
+        self.state = os.path.join(self.dir, "counter.json")
+        self.port = free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.srv = None
+        self.start()
+
+    def start(self):
+        self.srv = self._server_cls(("127.0.0.1", self.port), self.state, self.counter_id)
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if self.srv is not None:
+            self.srv.shutdown()
+            self.srv.server_close()
+            self.srv = None
+
+    def reset(self):
+        from app.counter import CounterStore
+        self.srv.store = CounterStore(self.counter_id)

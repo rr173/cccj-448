@@ -59,6 +59,8 @@ def _revive_times(store):
         _walk_times(rec, {"start", "end", "created_at", "closed_at", "at"})
     for ev in store.evidence.values():
         _walk_times(ev, {"start", "end", "created_at"})
+    for loan in store.loans.values():
+        _walk_times(loan, {"deadline"})
 
 
 class Store:
@@ -76,6 +78,11 @@ class Store:
         self.scopes = {}
         self.executed_steps = {}
         self.audit = []
+        # Equipment kit lending (reception-desk side)
+        self.equipment_types = {}
+        self.equipment_items = {}
+        self.counters = {}
+        self.loans = {}
 
     # ---------------------------------------------------------------- ids
     def next_id(self, prefix):
@@ -181,6 +188,10 @@ class Store:
             "scopes": self.scopes,
             "executed_steps": self.executed_steps,
             "audit": self.audit,
+            "equipment_types": self.equipment_types,
+            "equipment_items": self.equipment_items,
+            "counters": self.counters,
+            "loans": self.loans,
         }
 
     def save(self, path):
@@ -197,7 +208,8 @@ class Store:
             raw = json.load(fh)
         for key in ("categories", "stations", "steps", "guardians", "students",
                     "qualifications", "sessions", "evidence", "scopes",
-                    "executed_steps"):
+                    "executed_steps", "equipment_types", "equipment_items",
+                    "counters", "loans"):
             setattr(store, key, raw.get(key) or {})
         for sid, mapping in store.executed_steps.items():
             store.executed_steps[sid] = {k: (v if isinstance(v, str) else v.get("record_id"))

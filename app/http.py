@@ -8,6 +8,7 @@ import re
 
 from .util import DomainError
 from . import api
+from . import loans
 
 
 class Router:
@@ -83,6 +84,21 @@ def build_router():
     r.add("GET", "/trace/:qid", api.trace_qualification)
     r.add("POST", "/reverify", api.reverify)
     r.add("GET", "/audit", api.list_audit)
+    # Equipment kit lending (reception desk)
+    r.add("POST", "/equipment/types", loans.create_equipment_type)
+    r.add("GET", "/equipment/types", loans.list_equipment_types)
+    r.add("POST", "/equipment/items", loans.register_item)
+    r.add("GET", "/equipment/items", loans.list_items)
+    r.add("POST", "/counters", loans.create_counter)
+    r.add("GET", "/counters", loans.list_counters)
+    r.add("GET", "/counters/:cid/stock", loans.counter_stock)
+    r.add("POST", "/counters/:cid/sync", loans.sync_counter)
+    r.add("POST", "/loans", loans.create_loan)
+    r.add("GET", "/loans", loans.list_loans)
+    r.add("GET", "/loans/:lid", loans.get_loan)
+    r.add("POST", "/loans/:lid/authorize", loans.authorize_loan)
+    r.add("POST", "/loans/:lid/cancel", loans.cancel_loan)
+    r.add("POST", "/loans/:lid/sync", loans.sync_loan)
     return r
 
 
