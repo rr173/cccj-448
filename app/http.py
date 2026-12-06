@@ -10,6 +10,7 @@ from .util import DomainError
 from . import api
 from . import loans
 from . import returns
+from . import deposits
 
 
 class Router:
@@ -104,6 +105,23 @@ def build_router():
     r.add("GET", "/returns", returns.list_intakes)
     r.add("GET", "/returns/:iid", returns.get_intake)
     r.add("GET", "/loans/:lid/returns", returns.loan_returns)
+    # Deposit settlement and original-route refunds (mock payment service)
+    r.add("POST", "/payment/services", deposits.register_payment_service)
+    r.add("GET", "/payment/services", deposits.list_payment_services)
+    r.add("POST", "/payment/services/:pid/enable", deposits.enable_payment_service)
+    r.add("POST", "/loans/:lid/deposit", deposits.create_deposit)
+    r.add("GET", "/loans/:lid/deposit", deposits.get_deposit)
+    r.add("POST", "/loans/:lid/deposit/terminate", deposits.terminate_deposit)
+    r.add("POST", "/loans/:lid/deposit/pieces/:serial/ruling", deposits.rule_piece)
+    r.add("POST", "/loans/:lid/deposit/refunds", deposits.create_refund)
+    r.add("GET", "/loans/:lid/deposit/refunds", deposits.list_loan_refunds)
+    r.add("GET", "/deposits", deposits.list_deposits)
+    r.add("POST", "/deposits", deposits.create_deposit_root)
+    r.add("GET", "/deposits/:did", deposits.get_deposit_by_id)
+    r.add("POST", "/deposits/refunds", deposits.create_refund_root)
+    r.add("GET", "/refunds/:app_id", deposits.get_refund)
+    r.add("POST", "/refunds/:app_id/query", deposits.query_refund)
+    r.add("POST", "/deposits/refunds/sync", deposits.sync_refunds)
     return r
 
 

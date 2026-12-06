@@ -15,10 +15,11 @@ python3 -m app.main --port 9000 --state /tmp/w.json
 python3 -m app.counter --counter-id counter-A --port 9101 --state data/counter-A.json
 ```
 
-测试：`python3 -m unittest discover -s tests -t .`（69 个用例）
+测试：`python3 -m unittest discover -s tests -t .`（94 个用例）
 演示：`python3 -m tests.smoke` 会打印一段完整的多段监护、追溯失效、补证、恢复的流程。
 借用演示：`python3 -m tests.smoke_loans` 打印授权、断网交接、重连对账、取消、到期、换柜的完整流程。
 归还演示：`python3 -m tests.smoke_returns` 打印异柜分次收件、断网持久化、验收隔离复检、上架再借、重发旧记录冲突与重启收敛的完整流程。
+保证金演示：`python3 -m tests.smoke_deposits` 打印两人合付保证金、一件可退/一件待裁/一件未还、分笔原路退款、退款迟到占额与重查收敛、失败释放、终裁不翻案、双方重启的完整流程。
 
 ---
 
@@ -259,6 +260,156 @@ curl :8765/loans/L1                              # outstanding_serials 为空
 
 ---
 
+## 保证金结算（接待处 + 本地模拟支付）
+
+一张工坊借单可由两人合付一笔保证金。接待员在借单**首次授权之前**一次性录入：按借单中的器材类型给定**每件最高扣赔额**（整数分），以及一组付款记录（**凭据号 + 原付款来源 + 实收金额**）。确认后金额与付款来源固定；之后会员分件归还，系统按实际领用凭据上的序列号逐件留款/释放/裁定，并允许出资人按原付款凭据**分笔原路退款**，每笔退款带稳定申请号、可查进度。
+
+支付侧是一个**可单独启停、只用标准库的本地模拟支付服务**（`app.payment`），不触达真实支付；它按申请号幂等、持久化最终结果、支持按申请重查，并可用管理脚本模拟「钱已退但接待处没拿到回复」。
+
+```
+python3 -m app.payment --payment-id pay-mock --port 9201 --state data/payment.json
+```
+
+### 模型与金额口径（全部整数分）
+
+| 概念 | 说明 |
+| --- | --- |
+| **保证金 (deposit)** | 一张借单至多一笔，首次授权前确认；`caps={类型: 每件上限分}` 必须覆盖借单全部类型；`payments=[{credential, source, amount}]` 为一组实收记录。恒等式：`Σ payment.amount = Σ caps[t] × loan.items[t]`。 |
+| **付款凭据 (credential)** | 原付款来源的凭据号（如微信/支付宝流水号）。同一凭据全局只能入账一次（同一确认内重复或跨借单复用均 409）。确认后付款来源与金额不可改，也没有更新接口。 |
+| **逐件留款线 (piece)** | 领用对账后按交接凭据的 `serials` 逐序列号生成，`cap` 取该序列号所属类型的每件上限。状态：`outstanding`（无已确认收件）→ `awaiting_result`（已确认收件但无验收结论）→ `released`（**首次**验收合格，整件留款释放、扣赔 0）/ `awaiting_ruling`（**首次**验收不合格，全额上限继续留）→ `ruled`（接待员一次最终裁定 `deduction ∈ [0, cap]`，此后不可改）。 |
+| **扣赔依据 (basis)** | 每件线保留获胜收件的 id、收件柜台、裁决状态、完整验收历史（事件 id/verdict/note/at）、确认与上架时间，以及终裁 `{deduction, reason, at, by}`。 |
+| **退款单 (refund)** | 以稳定 `application_id` 为幂等键：`{application_id, loan_id, credential, amount, status}`。接待处状态 `requested`（已落意图、调用支付中）/ `unknown`（超时或支付侧未终态）/ `succeeded` / `failed`；另记支付侧状态与历史。 |
+| **额度账 (accounting)** | `unreleased_retention`（未终局件的全额上限）+ `final_deductions`（已裁定扣赔）+ `refund_used`（`succeeded` 与 `unknown/requested` 金额之和）+ `available_total` = 实收合计 − 前三项。`failed` 不计入占用。 |
+
+### 关键规则如何落地
+
+1. **确认即定型**：校验全部通过后一次写入；合计不等、凭据重复/已入账、上限缺类型/超额类型、金额非正整数分、借单已有轮次或已有保证金，一律 4xx 且不落任何记录。
+2. **旧流程不受影响**：没有保证金的借单与以前完全一致；保证金借单的授权/领用/归还仍走原流程，保证金模块只在对账后被动刷新逐件状态，不阻塞借用。
+3. **未领用留足全额**：借单尚无交接凭据时 `available_total=0`，任何退款都被整单额度拒绝。会员放弃时，仅当**没有未结清授权轮次**（有轮次须先取消并经柜台 sync 确认 `not_handed_over`）且**从未交接**，才可 `POST /loans/:lid/deposit/terminate`：保证金置 `terminated`、借单置 `terminated`（`order_state` 新增该态），全额退款额度开放；此后 `authorize` 直接 409。终止幂等。
+4. **只有已确认对应收件能动留款**：逐件线只认 `(本借单交接凭据 id, 序列号)` 上裁决为 `confirmed/shelved` 的获胜收件；`pending`/`conflict`（含凭据不匹配、同件重复、`stale_generation` 代际冲突）不改变留款。
+5. **首次结论决定路径**：首次验收 `pass` → 自动释放整件；首次 `fail` → 必须由接待员作**唯一一次**终裁，可扣 0 到上限，`cap − deduction` 即该件可退。之后即使复检 `pass` 并上架，`ruled` 金额也不被覆盖；同 id 收件重发、老凭据迟到记录、同一序列号下一笔借还都只按凭据代际隔离，既不能改上一笔已定金额，也不能结算下一笔借用（新借单的保证金线绑定新凭据，未还即全额留）。
+6. **退款双上限**（创建时在服务写锁内原子校验）：
+   - 凭据上限：`amount ≤ 该凭据实收 − 已成功退 − 未决(unknown/requested)占用`；
+   - 整单上限：`amount ≤ 实收 − 未释放留款 − 最终扣赔 − 已成功退 − 未决退款`。
+   超额分别返回 409 与 `details` 中的完整额度账。
+7. **申请号即幂等键**：同一 `application_id` 同载荷重发返回原退款（200 `idempotent:true`）；同号改凭据/金额/借单返回 409。接待处与支付服务两侧都按申请号去重，并发同号只产生一笔。
+8. **未知占额、失败释放**：调用支付超时/连接失败或支付侧返回 `pending` → 接待处置 `unknown`，金额继续计入占用；`POST /refunds/:app_id/query` 与 `POST /deposits/refunds/sync` 按申请重查支付侧：确认 `succeeded` 转成功（占用转为已退，额度口径不变），确认 `failed` 转失败并**释放额度**，之后可用新申请号再退。支付侧终态不可改写。
+9. **并发与重启安全**：接待处 `ThreadingHTTPServer` 的分发在 `Store.lock`（可重入）内串行执行「校验→建退款→落盘」，退款意图先写状态文件再调支付；支付服务同样以锁保护按申请号的检查-创建并自行原子落盘。双方重启后从各自 JSON 状态恢复，`sync` 重查即可收敛；并发不同申请号在总额度内最多放行不超额的笔数，同申请号并发只有一笔。
+
+### 接待处接口（保证金）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/payment/services` | `{id?, name?, base_url}` 登记模拟支付服务 |
+| GET | `/payment/services` | 支付服务列表（含 `enabled`） |
+| POST | `/payment/services/:pid/enable` | `{enabled:bool}` 启用/停用；启用一个会停用其他，退款走唯一启用渠道 |
+| POST | `/loans/:lid/deposit` | **首次授权前**确认保证金：`{id?, caps:{type_id:每件上限分}, payments:[{credential, source, amount}]}` → 201 完整结算单 |
+| GET | `/loans/:lid/deposit` | 按借单查清：实收、各类型上限、各凭据已退/占用/可用、逐件留款与扣赔依据、额度账、各笔退款进度 |
+| POST | `/loans/:lid/deposit/terminate` | `{reason?}` 终止从未领用的保证金借单，开放全额退款；之后不可授权 |
+| POST | `/loans/:lid/deposit/pieces/:serial/ruling` | `{deduction, reason?, by?}` 首次不合格后的唯一终裁（`0 ≤ deduction ≤ cap`） |
+| POST | `/loans/:lid/deposit/refunds` | `{application_id, credential, amount, note?}` 分笔原路退款（201；未知结果时退款状态为 `unknown`） |
+| GET | `/loans/:lid/deposit/refunds` | 该借单全部退款进度 |
+| GET | `/deposits` · `/deposits/:did` | 全部保证金 / 单笔结算单 |
+| POST | `/deposits` | 根路径别名，body 额外带 `loan_id` |
+| POST | `/deposits/refunds` | 根路径别名，body 额外带 `loan_id` |
+| GET | `/refunds/:app_id` | 按稳定申请号查接待处退款进度 |
+| POST | `/refunds/:app_id/query` | 按申请号向支付服务重查并收敛 |
+| POST | `/deposits/refunds/sync` | 重查所有未终态退款，返回 `{queried,succeeded,failed,still_unknown,errors}` |
+
+借单详情 `GET /loans/:lid` 现含 `deposit_id` 与 `terminated`；`state` 在终止后为 `terminated`。`POST /counters/:cid/sync` 的对账在归还裁决后自动刷新全部保证金逐件结算（终裁不被覆盖）。
+
+### 模拟支付服务接口（`app.payment`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/health` | 存活（含 `payment_id`） |
+| POST | `/refunds` | `{application_id, loan_id?, credential, source?, amount}` 退款；同号同载荷幂等返回原记录，同号异载荷 409 |
+| GET | `/refunds` · `/refunds/:aid` | 全部退款 / **按申请号重查**（`pending`/`succeeded`/`failed` + 历史） |
+| POST | `/admin/behavior` | `{application_id?:"*", behavior:"success"\|"fail"\|"late_success"\|"silent"}` 设定脚本：`late_success` 已记成功并落盘但丢弃回复（超过接待处超时）；`silent` 保持 pending 且丢回复 |
+| GET | `/admin/behavior` | 当前脚本与默认行为 |
+| POST | `/admin/refunds/:aid/resolve` | `{status:"succeeded"\|"failed", reason?}` 为仍 pending 的退款裁定最终结果（已终态则原样返回） |
+| POST | `/admin/reset` · GET `/audit` | 清空模拟数据 / 审计日志 |
+
+支付服务与柜台一样各自持久化（写临时文件 + fsync + 原子 rename），重启后退款最终结果与脚本仍在；可随时 Ctrl-C 停进程模拟「支付渠道不可达」，接待处会把在途退款置 `unknown` 并继续占额。
+
+### 本地 HTTP 用法（curl 复跑）
+
+三个进程：接待处 `:8765`、柜台 A `:9101`、模拟支付 `:9201`（各自状态文件）。
+
+```bash
+python3 -m app.main     --port 8765 --state /tmp/desk.json
+python3 -m app.counter  --counter-id counter-A --port 9101 --state /tmp/counterA.json
+python3 -m app.payment  --payment-id pay-mock  --port 9201 --state /tmp/pay.json
+```
+
+```bash
+D=http://127.0.0.1:8765; C=http://127.0.0.1:9101; P=http://127.0.0.1:9201
+# 登记柜台、支付渠道并启用；登记两类器材与序列号
+curl -s -X POST $D/counters -d '{"id":"counter-A","name":"东门","base_url":"'$C'"}'
+curl -s -X POST $D/payment/services -d '{"id":"pay-mock","name":"模拟支付","base_url":"'$P'"}'
+curl -s -X POST $D/payment/services/pay-mock/enable -d '{"enabled":true}'
+curl -s -X POST $D/equipment/types -d '{"id":"tt-drill","name":"电钻"}'
+curl -s -X POST $D/equipment/types -d '{"id":"tt-bat","name":"电池"}'
+curl -s -X POST $D/equipment/items -d '{"serial":"DRILL-1","type_id":"tt-drill","counter_id":"counter-A"}'
+curl -s -X POST $D/equipment/items -d '{"serial":"BAT-1","type_id":"tt-bat","counter_id":"counter-A"}'
+curl -s -X POST $D/people -d '{"id":"mei","name":"小梅"}'
+
+# 受理借单；首次授权前确认两人合付保证金（60000 分 = 40000*1 + 20000*1）
+curl -s -X POST $D/loans -d '{"id":"L1","member_id":"mei","counter_id":"counter-A",
+  "items":{"tt-drill":1,"tt-bat":1},"deadline":"2099-01-01T10:00:00Z"}'
+curl -s -X POST $D/loans/L1/deposit -d '{
+  "caps":{"tt-drill":40000,"tt-bat":20000},
+  "payments":[
+    {"credential":"WX-0001","source":"微信 Alice","amount":40000},
+    {"credential":"ALI-0002","source":"支付宝 Bob","amount":20000}]}'
+
+# 沿用原流程授权、柜台整套领用、对账（记下 rounds[0].id 与 receipt.id）
+curl -s -X POST $D/loans/L1/authorize -d '{}'
+curl -s -X POST $C/authorizations/auth-0001/pickup -d '{"member_id":"mei"}'
+curl -s -X POST $D/counters/counter-A/sync -d '{}'
+
+# 电钻首次验收合格 -> 自动释放 40000；电池首次不合格 -> 待裁留 20000
+curl -s -X POST $C/returns -d '{"id":"rk-drill","receipt_id":"rcpt-auth-0001","serial":"DRILL-1","member_id":"mei"}'
+curl -s -X POST $C/returns/rk-drill/inspection -d '{"id":"insp-d","verdict":"pass"}'
+curl -s -X POST $C/returns -d '{"id":"rk-bat","receipt_id":"rcpt-auth-0001","serial":"BAT-1","member_id":"mei"}'
+curl -s -X POST $C/returns/rk-bat/inspection -d '{"id":"insp-b","verdict":"fail","note":"外壳开裂"}'
+curl -s -X POST $D/counters/counter-A/sync -d '{}'
+curl -s $D/loans/L1/deposit                       # 一件 released 可退、一件 awaiting_ruling
+
+# 接待员对电池作唯一终裁：扣 8000，其余 12000 可退
+curl -s -X POST $D/loans/L1/deposit/pieces/BAT-1/ruling \
+  -d '{"deduction":8000,"reason":"外壳开裂扣赔"}'
+
+# 分笔原路退款：指定凭据 + 金额（分）+ 稳定申请号
+curl -s -X POST $D/loans/L1/deposit/refunds \
+  -d '{"application_id":"RF-01","credential":"WX-0001","amount":30000}'
+# 模拟「已退钱但回复丢失」：先给支付侧登记脚本，再发起退款
+curl -s -X POST $P/admin/behavior -d '{"application_id":"RF-02","behavior":"late_success"}'
+curl -s -X POST $D/loans/L1/deposit/refunds \
+  -d '{"application_id":"RF-02","credential":"WX-0001","amount":10000}'   # -> unknown，额度仍占
+curl -s $D/loans/L1/deposit                       # 看 accounting.pending_occupied / available_total
+curl -s -X POST $D/refunds/RF-02/query -d '{}'   # 重查 -> succeeded，额度口径不变
+# 模拟无回复后渠道确定失败 -> 重查转 failed -> 额度释放
+curl -s -X POST $P/admin/behavior -d '{"application_id":"RF-03","behavior":"silent"}'
+curl -s -X POST $D/loans/L1/deposit/refunds \
+  -d '{"application_id":"RF-03","credential":"ALI-0002","amount":5000}'
+curl -s -X POST $P/admin/refunds/RF-03/resolve -d '{"status":"failed","reason":"账户异常"}'
+curl -s -X POST $D/refunds/RF-03/query -d '{}'
+curl -s -X POST $D/deposits/refunds/sync -d '{}'  # 批量重查所有未终态退款
+curl -s $D/loans/L1/deposit                       # 按借单查清全部账目与退款进度
+```
+
+终止从未领用的保证金借单（须先确认无未结清授权）：
+
+```bash
+curl -s -X POST $D/loans/L9/deposit/terminate -d '{"reason":"会员放弃"}'
+curl -s -X POST $D/loans/L9/authorize -d '{}'     # -> 409 terminated
+```
+
+`python3 -m tests.smoke_deposits` 会用进程内真实 HTTP 服务把上述剧情自动演一遍（含 3 件器材：一件合格可退、一件首次不合格待裁后终裁、一件未还；RF-01 成功、RF-02 迟到成功占额与重查、RF-03 无回复→失败释放→RF-04 新申请、终裁后复检上架不翻案、RF-05 结清、双方重启收敛与同号重放），并打印每步的结算单摘要。
+
+---
+
 ## 目录
 
 ```
@@ -269,11 +420,13 @@ app/quals.py     签发、链检查、级联、support 重算
 app/api.py       各接口的处理函数
 app/loans.py     器材借用（接待处侧）：借单、授权轮次、库存账、与柜台对账
 app/returns.py   逐件归还（接待处侧）：收件入库、两阶段裁决、未还清单、隔离与上架、代际保护
+app/deposits.py  保证金结算（接待处侧）：录入确认、终止、逐件留款/终裁、双上限分笔退款、申请号幂等与重查
+app/payment.py   本地模拟支付服务：独立持久化、按申请号幂等退款、迟到/无回复脚本与管理端裁定
 app/counter.py   借用柜台服务：独立持久化、离线交接/收件/验收、幂等与乱序安全
 app/http.py      路由表
-app/server.py    HTTP 收发、错误映射、持久化钩子
+app/server.py    HTTP 收发、错误映射、写锁与持久化钩子
 app/main.py      命令行入口
-tests/           单元与端到端用例，smoke 与 smoke_loans 演示
+tests/           单元与端到端用例，smoke、smoke_loans、smoke_returns、smoke_deposits 演示
 ```
 
 ## 已知边界
@@ -283,3 +436,5 @@ tests/           单元与端到端用例，smoke 与 smoke_loans 演示
 - 追溯作废后不允许 `restore`，按题意只能重新签发新的资格。
 - 接待处到柜台的投递是"请求时尽力送达 + sync 补发"，没有后台重传线程；断网期间的未送达消息在下次 `sync` 时补发。与现有服务一致，柜台领取请求里的 `at` 时间由调用方提供（默认取本机当前时间）。
 - 器材只登记不注销。借出后状态为 `on_loan`；逐件归还后，验收合格转 `available`（在收件柜台可借）、未验收或不合格转 `quarantine`（留收件柜隔离、可复检）。归还裁决在 `sync` 时收敛，没有后台进程。
+- 保证金退款接入的是仓库自带的 `app.payment` 模拟服务，没有真实支付网关；「迟到回复」用脚本丢弃响应并让接待处 1.2s 读超时来模拟，脚本里的丢回复延时（`DROP_DELAY`）略大于该超时。接待处到支付/柜台的 HTTP 调用在请求线程内同步进行，分发锁会串行化写请求（含对账），适合工坊单机；未做跨进程写锁，多进程共用同一状态文件不在支持范围内。
+- 保证金金额一律整数分且不做货币换算；`caps` 必须与借单 `items` 的类型集合严格一致，因此一笔保证金的实收恒等于全部件上限之和，不存在「超出上限的预收」。终裁是一次性的，界面/接口都不提供改判入口（与题意一致）。

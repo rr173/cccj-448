@@ -30,6 +30,7 @@ import urllib.request
 
 from .api import need, usable_qualification
 from . import returns
+from . import deposits
 from .util import DomainError, fmt_dt, now, parse_dt
 
 LINK_TIMEOUT = 3.0  # seconds; the link to a counter is expected to be flaky
@@ -80,6 +81,8 @@ def active_round(loan):
 
 
 def order_state(loan):
+    if loan.get("terminated"):
+        return "terminated"
     for rnd in loan["rounds"]:
         if rnd["settled"] and rnd["settled"]["outcome"] == "handed_over":
             return "fulfilled"
@@ -207,6 +210,8 @@ def loan_view(store, loan):
             "counter_id": last["counter_id"] if last else loan["counter_id"],
             "items": loan["items"], "deadline": fmt_dt(loan["deadline"]),
             "state": order_state(loan),
+            "deposit_id": loan.get("deposit_id"),
+            "terminated": loan.get("terminated"),
             "pending_verification": pending,
             "rounds": [round_view(r) for r in loan["rounds"]],
             "receipt": receipt,
@@ -417,6 +422,9 @@ def get_loan(store, body, params):
 def authorize_loan(store, body, params):
     """Open a new authorization round and try to deliver it to the counter."""
     loan = _loan(store, params["lid"])
+    if loan.get("terminated"):
+        raise DomainError(409, "loan order was terminated after the member gave "
+                               "up; it can no longer be authorized")
     if order_state(loan) == "fulfilled":
         raise DomainError(409, "loan order is already fulfilled")
     if active_round(loan) is not None:
@@ -591,6 +599,10 @@ def _sync_counter(store, cid):
         report["stock"] = stock_view(store, cid)
         return 200, report
     returns.adjudicate_all(store)
+    # The deposit's per-piece retention follows the same confirmed winners and
+    # inspection history; rulings are applied inside the deposit module and are
+    # never overwritten by reconciliation.
+    deposits.refresh_all(store)
     for intake in sorted(store.intakes.values(), key=lambda r: r["id"]):
         if intake["counter_id"] != cid:
             continue

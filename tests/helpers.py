@@ -66,6 +66,7 @@ class Base(unittest.TestCase):
         # fresh store per test, served by the same HTTP server object
         from app.store import Store
         self.srv.store = Store()
+        self.srv.store.path = self.srv.store_path
         self.c = Client(self.base)
 
 
@@ -157,3 +158,40 @@ class CounterRig:
         # The new store starts at inventory_version 0 again; make sure nothing
         # cached on the listening server object survives the reset.
         self.srv.store.counter_id = self.counter_id
+
+
+class PaymentRig:
+    """A mock payment service that tests/smoke can stop and start at will.
+
+    Restarting keeps the same port and state file, exercising the real
+    persistence path; the reception desk keeps pointing at the same base URL.
+    """
+
+    def __init__(self, payment_id):
+        from app.payment import PaymentServer
+        self.payment_id = payment_id
+        self._server_cls = PaymentServer
+        self.dir = tempfile.mkdtemp()
+        self.state = os.path.join(self.dir, "payment.json")
+        self.port = free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.srv = None
+        self.thread = None
+        self.start()
+
+    def start(self):
+        self.srv = self._server_cls(("127.0.0.1", self.port), self.state,
+                                     self.payment_id)
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if self.srv is not None:
+            self.srv.shutdown()
+            self.srv.server_close()
+            self.srv = None
+
+    def reset(self):
+        from app.payment import PaymentStore
+        self.srv.store = PaymentStore(self.payment_id)
+        self.srv.store.path = self.state

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 
 from .util import fmt_dt, now, DomainError, parse_dt
 
@@ -88,6 +89,16 @@ class Store:
         self.loans = {}
         # Item returns (per-piece intake records adjudicated during counter sync)
         self.intakes = {}
+        # Deposit settlement (one per loan, confirmed before first authorization)
+        self.deposits = {}
+        # Refund applications keyed by the stable application id
+        self.refunds = {}
+        # Registered local mock payment services (at most one enabled at a time)
+        self.payment_services = {}
+        # Serializes check-then-mutate request handling in the threaded server.
+        self.lock = threading.RLock()
+        # State file path, set by the server so domain code can write-ahead.
+        self.path = None
 
     # ---------------------------------------------------------------- ids
     def next_id(self, prefix):
@@ -198,6 +209,9 @@ class Store:
             "counters": self.counters,
             "loans": self.loans,
             "intakes": self.intakes,
+            "deposits": self.deposits,
+            "refunds": self.refunds,
+            "payment_services": self.payment_services,
         }
 
     def save(self, path):
@@ -215,7 +229,8 @@ class Store:
         for key in ("categories", "stations", "steps", "guardians", "students",
                     "qualifications", "sessions", "evidence", "scopes",
                     "executed_steps", "equipment_types", "equipment_items",
-                    "counters", "loans", "intakes"):
+                    "counters", "loans", "intakes", "deposits", "refunds",
+                    "payment_services"):
             setattr(store, key, raw.get(key) or {})
         for sid, mapping in store.executed_steps.items():
             store.executed_steps[sid] = {k: (v if isinstance(v, str) else v.get("record_id"))

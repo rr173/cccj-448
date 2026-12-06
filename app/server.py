@@ -19,6 +19,7 @@ class WorkshopServer(ThreadingHTTPServer):
     def __init__(self, addr, store_path):
         self.store_path = store_path
         self.store = Store.load(store_path)
+        self.store.path = store_path
         super().__init__(addr, Handler)
 
     def persist(self):
@@ -56,12 +57,16 @@ class Handler(BaseHTTPRequestHandler):
                 body = json_body(self)
             else:
                 body = {}
-            result = handler(self.server.store, body, params)
-            if isinstance(result, tuple):
-                status, payload = result
-            else:
-                status, payload = 200, result
-            self.server.persist()
+            # Serialize the whole check-then-mutate-and-persist critical
+            # section so concurrent refund applications cannot both pass the
+            # quota checks and over-refund.
+            with self.server.store.lock:
+                result = handler(self.server.store, body, params)
+                if isinstance(result, tuple):
+                    status, payload = result
+                else:
+                    status, payload = 200, result
+                self.server.persist()
             self._send(status, payload)
         except DomainError as exc:
             self._send(exc.status, {"error": exc.message,
