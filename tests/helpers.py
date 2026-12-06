@@ -154,3 +154,6 @@ class CounterRig:
     def reset(self):
         from app.counter import CounterStore
         self.srv.store = CounterStore(self.counter_id)
+        # The new store starts at inventory_version 0 again; make sure nothing
+        # cached on the listening server object survives the reset.
+        self.srv.store.counter_id = self.counter_id

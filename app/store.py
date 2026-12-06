@@ -61,6 +61,9 @@ def _revive_times(store):
         _walk_times(ev, {"start", "end", "created_at"})
     for loan in store.loans.values():
         _walk_times(loan, {"deadline"})
+    for intake in store.intakes.values():
+        _walk_times(intake, {"received_at", "confirmed_at", "shelved_at",
+                             "created_at", "updated_at", "at"})
 
 
 class Store:
@@ -83,6 +86,8 @@ class Store:
         self.equipment_items = {}
         self.counters = {}
         self.loans = {}
+        # Item returns (per-piece intake records adjudicated during counter sync)
+        self.intakes = {}
 
     # ---------------------------------------------------------------- ids
     def next_id(self, prefix):
@@ -192,6 +197,7 @@ class Store:
             "equipment_items": self.equipment_items,
             "counters": self.counters,
             "loans": self.loans,
+            "intakes": self.intakes,
         }
 
     def save(self, path):
@@ -209,7 +215,7 @@ class Store:
         for key in ("categories", "stations", "steps", "guardians", "students",
                     "qualifications", "sessions", "evidence", "scopes",
                     "executed_steps", "equipment_types", "equipment_items",
-                    "counters", "loans"):
+                    "counters", "loans", "intakes"):
             setattr(store, key, raw.get(key) or {})
         for sid, mapping in store.executed_steps.items():
             store.executed_steps[sid] = {k: (v if isinstance(v, str) else v.get("record_id"))

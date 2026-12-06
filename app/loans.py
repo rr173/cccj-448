@@ -29,6 +29,7 @@ import urllib.error
 import urllib.request
 
 from .api import need, usable_qualification
+from . import returns
 from .util import DomainError, fmt_dt, now, parse_dt
 
 LINK_TIMEOUT = 3.0  # seconds; the link to a counter is expected to be flaky
@@ -110,6 +111,7 @@ def stock_view(store, cid):
 
     def slot(tid):
         return per_type.setdefault(tid, {"total": 0, "on_loan": 0, "reserved": 0,
+                                         "quarantine": 0,
                                          "available": 0, "reserved_by": []})
 
     for item in store.equipment_items.values():
@@ -119,6 +121,9 @@ def stock_view(store, cid):
         s["total"] += 1
         if item["status"] == "on_loan":
             s["on_loan"] += 1
+        elif item["status"] == "quarantine":
+            # Held at the counter after a failed/unsolved return: not lendable.
+            s["quarantine"] += 1
     for loan in store.loans.values():
         rnd = active_round(loan)
         if rnd is None or rnd["counter_id"] != cid:
@@ -129,7 +134,7 @@ def stock_view(store, cid):
             s["reserved_by"].append({"auth_id": rnd["id"], "order_id": loan["id"],
                                      "count": count})
     for s in per_type.values():
-        s["available"] = s["total"] - s["on_loan"] - s["reserved"]
+        s["available"] = s["total"] - s["on_loan"] - s["reserved"] - s["quarantine"]
     return per_type
 
 
@@ -143,7 +148,10 @@ def type_view(t):
 def item_view(i):
     return {"serial": i["serial"], "type_id": i["type_id"],
             "counter_id": i["counter_id"], "status": i["status"],
-            "on_loan_by": i.get("on_loan_by"), "registered_at": i["registered_at"]}
+            "on_loan_by": i.get("on_loan_by"),
+            "loan_receipt_id": i.get("loan_receipt_id"),
+            "available_at": i.get("available_at"),
+            "registered_at": i["registered_at"]}
 
 
 def counter_view(c):
@@ -182,6 +190,19 @@ def loan_view(store, loan):
     # "nothing happened yet"; once it is waiting on the counter (cancel
     # requested or deadline reached) the order is pending verification.
     pending = bool(rnd and (rnd["cancel_requested_at"] or now() >= rnd["deadline"]))
+    outstanding = returns.outstanding_serials(store, loan)
+    returned = []
+    if receipt is not None:
+        confirmed = {r["serial"]: r for r in store.intakes.values()
+                     if r.get("loan_id") == loan["id"]
+                     and r["status"] in ("confirmed", "shelved")}
+        for serial in receipt.get("serials") or []:
+            if serial in confirmed:
+                r = confirmed[serial]
+                returned.append({"serial": serial, "intake_id": r["id"],
+                                 "counter_id": r["counter_id"],
+                                 "inspection": returns.latest_verdict(r),
+                                 "state": r["status"]})
     return {"id": loan["id"], "member_id": loan["member_id"],
             "counter_id": last["counter_id"] if last else loan["counter_id"],
             "items": loan["items"], "deadline": fmt_dt(loan["deadline"]),
@@ -189,6 +210,8 @@ def loan_view(store, loan):
             "pending_verification": pending,
             "rounds": [round_view(r) for r in loan["rounds"]],
             "receipt": receipt,
+            "outstanding_serials": outstanding,
+            "returned_serials": returned,
             "created_at": loan["created_at"]}
 
 
@@ -261,6 +284,10 @@ def _mark_on_loan(store, loan, rnd, receipt):
             continue
         item["status"] = "on_loan"
         item["on_loan_by"] = loan["id"]
+        # Stamp the loan generation: stale intakes from an older receipt can
+        # never move this piece back once a newer loan has issued it.
+        item["loan_receipt_id"] = receipt.get("id")
+        item["available_at"] = None
     return problems
 
 
@@ -338,7 +365,9 @@ def register_item(store, body, params):
     if serial in store.equipment_items:
         raise DomainError(409, f"serial {serial!r} is already registered")
     item = {"serial": serial, "type_id": etype["id"], "counter_id": counter["id"],
-            "status": "available", "on_loan_by": None, "registered_at": fmt_dt(now())}
+            "status": "available", "on_loan_by": None,
+            "loan_receipt_id": None, "available_at": counter["id"],
+            "registered_at": fmt_dt(now())}
     store.equipment_items[serial] = item
     counter["inventory_version"] += 1
     store.log("equipment_registered", serial=serial, type_id=etype["id"],
@@ -466,15 +495,50 @@ def sync_loan(store, body, params):
     return _sync_counter(store, cid)
 
 
+def _roster_for(store, cid):
+    return [item_view(i) for i in
+            sorted(store.equipment_items.values(), key=lambda x: x["serial"])
+            if i["counter_id"] == cid]
+
+
+def _push_counter_returns(store, counter):
+    """Push adjudication results and the fresh roster back to one counter."""
+    pushed_status, pushed_inventory = [], False
+    for intake in sorted(store.intakes.values(), key=lambda r: r["id"]):
+        if intake["counter_id"] != counter["id"]:
+            continue
+        try:
+            _request("POST",
+                     f"{counter['base_url']}/returns/{intake['id']}/desk-status",
+                     returns.desk_status_payload(intake))
+            pushed_status.append(intake["id"])
+        except DomainError:
+            break  # link flaky: retry at the next sync
+    try:
+        _, ack = _request("POST", counter["base_url"] + "/inventory",
+                          {"inventory_version": counter["inventory_version"],
+                           "roster": _roster_for(store, counter["id"])})
+        pushed_inventory = bool(ack.get("applied"))
+    except DomainError:
+        pass
+    return pushed_status, pushed_inventory
+
+
 def _sync_counter(store, cid):
     """Reconcile with one counter: push pending messages, pull its states.
 
     Safe to repeat at any time; every step is idempotent on both sides.
+    Besides authorizations the sync now also pulls the counter's per-piece
+    return intakes, adjudicates them at the desk, and pushes the verdicts and
+    the refreshed roster back so both sides converge after reconnection.
     """
     counter = _counter(store, cid)
     base = counter["base_url"]
     report = {"counter_id": cid, "ok": True, "delivered": [],
               "cancels_delivered": [], "settled": [], "unknown_to_reception": [],
+              "returns": {"ingested": 0, "confirmed": [], "conflicts": [],
+                          "pending": 0, "shelved": [], "status_pushed": [],
+                          "inventory_pushed": False},
               "error": None}
     # Push phase: undelivered authorizations first, then pending cancels.
     for loan in sorted(store.loans.values(), key=lambda l: l["created_at"]):
@@ -515,5 +579,36 @@ def _sync_counter(store, cid):
             report["unknown_to_reception"].append(view.get("id"))
             continue
         _reconcile_auth(store, view, report)
+    # Return phase: pull per-piece intakes, then let the desk adjudicate.
+    try:
+        _, intake_views = _request("GET", base + "/returns")
+        before = set(store.intakes)
+        returns.pull_counter_intakes(store, cid, intake_views)
+        report["returns"]["ingested"] = len(set(store.intakes) - before)
+    except DomainError as exc:
+        report["ok"] = False
+        report["error"] = exc.message
+        report["stock"] = stock_view(store, cid)
+        return 200, report
+    returns.adjudicate_all(store)
+    for intake in sorted(store.intakes.values(), key=lambda r: r["id"]):
+        if intake["counter_id"] != cid:
+            continue
+        bucket = {"confirmed": "confirmed", "conflict": "conflicts",
+                  "shelved": "shelved"}.get(intake["status"])
+        if bucket == "confirmed":
+            report["returns"]["confirmed"].append(intake["id"])
+        elif bucket == "conflicts":
+            report["returns"]["conflicts"].append(
+                {"intake_id": intake["id"], "reason": intake.get("reason")})
+        elif bucket == "shelved":
+            report["returns"]["shelved"].append(intake["id"])
+        elif intake["status"] == "pending":
+            report["returns"]["pending"] += 1
+    # Push phase (returns): verdicts back to the counter, then the roster it
+    # must assemble future kits from (monotonic by inventory_version).
+    pushed, inv = _push_counter_returns(store, counter)
+    report["returns"]["status_pushed"] = pushed
+    report["returns"]["inventory_pushed"] = inv
     report["stock"] = stock_view(store, cid)
     return 200, report

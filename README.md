@@ -15,9 +15,10 @@ python3 -m app.main --port 9000 --state /tmp/w.json
 python3 -m app.counter --counter-id counter-A --port 9101 --state data/counter-A.json
 ```
 
-测试：`python3 -m unittest discover -s tests -t .`（51 个用例）
+测试：`python3 -m unittest discover -s tests -t .`（69 个用例）
 演示：`python3 -m tests.smoke` 会打印一段完整的多段监护、追溯失效、补证、恢复的流程。
 借用演示：`python3 -m tests.smoke_loans` 打印授权、断网交接、重连对账、取消、到期、换柜的完整流程。
+归还演示：`python3 -m tests.smoke_returns` 打印异柜分次收件、断网持久化、验收隔离复检、上架再借、重发旧记录冲突与重启收敛的完整流程。
 
 ---
 
@@ -116,7 +117,7 @@ python3 -m app.counter --counter-id counter-A --port 9101 --state data/counter-A
 | 概念 | 说明 |
 | --- | --- |
 | **器材类型 (equipment type)** | 可要求会员持有某类**可用资格**（`required_category` 指向上文的技能类别）。 |
-| **器材 (item)** | 按序列号登记在**一个**柜台，属于一种类型；状态 `available` → `on_loan`（借用范围到领用为止，不建模归还）。 |
+| **器材 (item)** | 按序列号登记在**一个**柜台，属于一种类型；状态 `available` → `on_loan`，逐件归还后验收合格回 `available`（在收件柜台重新上架）、未验收/不合格为 `quarantine`（隔离可复检）。 |
 | **柜台 (counter)** | 登记 `base_url` 的独立服务；接待处按 `inventory_version` 随授权推送器材清单快照。 |
 | **借单 (loan order)** | 会员、柜台、各类型件数、领用截止时间。状态：`open`（无未结清授权）→ `authorized`（有未结清授权轮次）→ `fulfilled`（已交接，终态）。 |
 | **授权轮次 (round)** | 一次针对某柜台的授权，携带截止时间、件数与清单快照。只能以**实际交接**或**柜台确认未交接且已关闭**（取消/到期）结清。 |
@@ -192,6 +193,72 @@ curl :8765/loans/L1                              # → fulfilled，含凭据
 
 ---
 
+## 器材逐件归还周转（收件柜台 + 接待处裁决）
+
+会员把一套工具分件归还：今天把电钻交到东门、下周把附件交到西门都可以。**任一已登记柜台**都能凭「原领用凭据编号 + 器材序列号」逐件收件；柜台断网时收件与验收仍可办理，两项都落在柜台自己的状态文件里，重启后可查。接待处在对账时才做权威裁决，并把裁决结果和最新清单推回柜台。
+
+### 模型与状态
+
+| 概念 | 说明 |
+| --- | --- |
+| **收件记录 (intake)** | 柜台对一件实物的一次收件，带**稳定标识**（柜台生成 `intake-<柜台>-<序号>`，也可由调用方指定 `id`）。重发同一标识保留原记录与验收历史；同一标识改指另一件直接 409，原记录不动。 |
+| **验收事件 (inspection)** | `pass`/`fail`，同样带稳定标识、可重发幂等。不合格的实物留在收件柜**隔离区**，可反复复检；复检合格后才上架。 |
+| **裁决状态（接待处）** | `pending`（先到的收件，等发放结果补到）/ `confirmed`（确认原柜确实发出、且该件属于本次借出）/ `conflict`（凭据与序列号不匹配，或同一件本次借出已被另一笔收件确认；或新借出后老凭据的迟到记录）/ `shelved`（确认且验收合格，已在收件柜上架，归还结束）。 |
+| **未还清单** | 借单按件维护。一件只要有 `confirmed`/`shelved` 的收件就从原借单未还清单移除——**即使验收不合格、仍在隔离**。 |
+| **器材代次** | 每件器材记下当前借出的凭据号 `loan_receipt_id`。新借出发生后，老凭据的迟到/重复收件、验收、领用结果与柜台清单都不能把它归回上一轮，也不能释放其他借单的库存（裁决为 `stale_generation` 冲突）。 |
+
+### 关键规则如何落地
+
+1. **逐件确认、互不阻塞**：同一套的其他件没还，不影响已还件验收上架。
+2. **接待处两条件才计已还**：① 原柜台确实在该凭据（授权轮次的交接收据）上发出了这个序列号；② 本次收件引用的凭据与该件匹配。两条件未齐（发放结果还没对账到）时收件保持 `pending`，不动器材账、不释放库存。
+3. **冲突不释放库存**：凭据/序列号不匹配、同件本次借出已由另一笔收件确认，都判 `conflict`，实物留收件柜隔离，未还清单不减少。
+4. **合格才进可借库存**：只有「收件确认 + 验收合格」才把器材在**收件柜台**计为 `available`，可被现有授权/领用流程再次发出；不合格是 `quarantine`，不计可借。每件任何时刻至多归一个柜台可借。
+5. **幂等与代际安全**：收件与验收都按稳定标识幂等；裁决两阶段（先结构判冲突，再在有效申请里取首个获胜者），已确认记录永久占住该件的获胜槽。
+6. **重启重连收敛**：柜台重启读自己的状态文件（收件+验收都在）；接待处重启后 `sync` 拉取全部收件重裁，并回推裁决与按 `inventory_version` 单调应用的清单快照。
+
+### 柜台服务接口（归还）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/returns` | `{id?, receipt_id, serial, member_id?}` 登记一件收件（断网可办，幂等；同 id 换件 409） |
+| GET | `/returns` · `/returns/:iid` | 本柜收件列表 / 详情（含验收历史、`physical_state`、接待处裁决 `desk_status`） |
+| POST | `/returns/:iid/inspection` | `{id?, verdict:"pass"\|"fail", note?, at?}` 登记验收；不合格可复检，已上架/冲突件拒办 |
+| POST | `/returns/:iid/desk-status` | 接待处回推裁决（`pending`/`confirmed`/`conflict`/`shelved`），单调不翻案 |
+| POST | `/inventory` | 接待处推送该柜权威清单快照，按 `inventory_version` 单调应用 |
+| GET | `/return-stock` | 收件侧实物视图：`shelf`（可借）/`quarantine`/`held_pending`/`awaiting_inspection`/`awaiting_shelving` 分桶 |
+
+### 接待处接口（归还）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/returns` · `/returns/:iid` | 全库收件裁决列表 / 详情 |
+| GET | `/loans/:lid/returns` | 该借单逐件 `outstanding` 未还清单与关联收件 |
+| GET | `/loans/:lid` | 现含 `outstanding_serials` 与 `returned_serials`（每件收件柜、验收结果、状态） |
+| GET | `/equipment/items` | 现含 `loan_receipt_id`（当前代次凭据）与 `available_at`（可借柜台）；状态新增 `quarantine` |
+| GET | `/counters/:cid/stock` | 分类型账新增 `quarantine`，`available = total − on_loan − reserved − quarantine` |
+| POST | `/counters/:cid/sync` | 对账报告新增 `returns` 段：收件入库、确认/冲突/待核/上架、裁决回推与清单推送结果 |
+
+### 本地 HTTP 操作示例（异柜分次归还）
+
+```
+# 柜台 A（东门）离线收到电钻并验收合格（接待处不可达也能办）
+curl -X POST :9101/returns -d '{"id":"rk-drill-1","receipt_id":"rcpt-auth-0007","serial":"DRILL-1","member_id":"mei"}'
+curl -X POST :9101/returns/rk-drill-1/inspection -d '{"id":"insp-1","verdict":"pass"}'
+# 重连后接待处对账：确认+上架，电钻从 L1 未还清单移除、成为东门可借库存
+curl -X POST :8765/counters/counter-A/sync
+# 一周后电池交到西门柜台 B，先判不合格入隔离
+curl -X POST :9102/returns -d '{"id":"rk-bat-1","receipt_id":"rcpt-auth-0007","serial":"BAT-1","member_id":"mei"}'
+curl -X POST :9102/returns/rk-bat-1/inspection -d '{"verdict":"fail","note":"外壳开裂"}'
+curl -X POST :8765/counters/counter-B/sync      # 确认归还但 quarantine，未还清单已清空
+curl -X POST :9102/returns/rk-bat-1/inspection -d '{"verdict":"pass","note":"复检合格"}'
+curl -X POST :8765/counters/counter-B/sync      # 上架，电池成为西门可借库存
+curl :8765/loans/L1                              # outstanding_serials 为空
+```
+
+`python3 -m tests.smoke_returns` 自动演示：断网收件+柜台重启、异柜分次归还、不合格隔离与复检、上架后经现有流程再借、重发同 id/老凭据迟到记录的冲突结果，以及双方重启重连后的对账收敛。
+
+---
+
 ## 目录
 
 ```
@@ -201,7 +268,8 @@ app/evaluate.py  证据引擎：时间窗口、可用性、覆盖、独立性
 app/quals.py     签发、链检查、级联、support 重算
 app/api.py       各接口的处理函数
 app/loans.py     器材借用（接待处侧）：借单、授权轮次、库存账、与柜台对账
-app/counter.py   借用柜台服务：独立持久化、离线交接、幂等与乱序安全
+app/returns.py   逐件归还（接待处侧）：收件入库、两阶段裁决、未还清单、隔离与上架、代际保护
+app/counter.py   借用柜台服务：独立持久化、离线交接/收件/验收、幂等与乱序安全
 app/http.py      路由表
 app/server.py    HTTP 收发、错误映射、持久化钩子
 app/main.py      命令行入口
@@ -214,4 +282,4 @@ tests/           单元与端到端用例，smoke 与 smoke_loans 演示
 - "尚未执行"用学员在该步骤的首个完成记录判定；若需允许学员重做同一工位，需要显式重开班次，这一层未做。
 - 追溯作废后不允许 `restore`，按题意只能重新签发新的资格。
 - 接待处到柜台的投递是"请求时尽力送达 + sync 补发"，没有后台重传线程；断网期间的未送达消息在下次 `sync` 时补发。与现有服务一致，柜台领取请求里的 `at` 时间由调用方提供（默认取本机当前时间）。
-- 器材只登记不注销；借出后状态停在 `on_loan`（借用范围到领用和未交接结清为止，不建模归还）。
+- 器材只登记不注销。借出后状态为 `on_loan`；逐件归还后，验收合格转 `available`（在收件柜台可借）、未验收或不合格转 `quarantine`（留收件柜隔离、可复检）。归还裁决在 `sync` 时收敛，没有后台进程。

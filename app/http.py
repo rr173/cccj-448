@@ -9,6 +9,7 @@ import re
 from .util import DomainError
 from . import api
 from . import loans
+from . import returns
 
 
 class Router:
@@ -99,6 +100,10 @@ def build_router():
     r.add("POST", "/loans/:lid/authorize", loans.authorize_loan)
     r.add("POST", "/loans/:lid/cancel", loans.cancel_loan)
     r.add("POST", "/loans/:lid/sync", loans.sync_loan)
+    # Per-piece item returns (adjudicated from counter intakes during sync)
+    r.add("GET", "/returns", returns.list_intakes)
+    r.add("GET", "/returns/:iid", returns.get_intake)
+    r.add("GET", "/loans/:lid/returns", returns.loan_returns)
     return r
 
 
